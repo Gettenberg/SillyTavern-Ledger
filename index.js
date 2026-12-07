@@ -26,6 +26,7 @@ const DEFAULT_DEF = {
     injectRole: 'system',
     prefix: '@',
     tag: 'mem',
+    wrapTag: 'memory',
 };
 
 // ───────────────────────────── definitions ─────────────────────────────
@@ -40,7 +41,9 @@ function normalizeDef(d) {
         injectRole: ROLES.includes(d.injectRole) ? d.injectRole : 'system',
         prefix: typeof d.prefix === 'string' && d.prefix.trim() ? d.prefix.trim() : '@',
         tag: /^[a-z0-9_-]{1,24}$/i.test(d.tag || '') ? d.tag : 'mem',
+        wrapTag: /^[a-z0-9_-]{1,24}$/i.test(d.wrapTag || '') ? d.wrapTag : 'memory',
     };
+    if (out.wrapTag.toLowerCase() === out.tag.toLowerCase()) out.wrapTag = out.tag.toLowerCase() === 'memory' ? 'ledger_state' : 'memory';
     const seen = new Set();
     for (const b of Array.isArray(d.blocks) ? d.blocks : []) {
         const id = String(b?.id ?? '').toLowerCase();
@@ -233,7 +236,7 @@ function buildInjection(state, def) {
     if (!def.blocks.length) return '';
     const px = def.prefix;
     const L = [
-        '<memory>',
+        `<${def.wrapTag}>`,
         `After your reply, update memory inside <${def.tag}></${def.tag}>. Write only what changed; omit unchanged blocks.`,
         `Commands start a line with ${px} . Ids refer to the numbers shown below.`,
     ];
@@ -255,7 +258,7 @@ function buildInjection(state, def) {
             else for (const line of s.value.split('\n')) L.push('  ' + line);
         }
     }
-    L.push('</memory>');
+    L.push(`</${def.wrapTag}>`);
     return L.join('\n');
 }
 
@@ -591,7 +594,8 @@ function renderSettings() {
             h('label', { class: 'ledger-field' }, 'Inject role',
                 h('select', { class: 'text_pole', onchange: (e) => { def.injectRole = e.target.value; touch(); } }, ROLES.map((r) => h('option', { value: r, text: r, selected: r === def.injectRole })))),
             txt('Command prefix', 'prefix', (v) => v.length > 0),
-            txt('Tag name', 'tag', (v) => /^[a-z0-9_-]{1,24}$/i.test(v)),
+            txt('Tag name (model writes commands in it)', 'tag', (v) => /^[a-z0-9_-]{1,24}$/i.test(v) && v.toLowerCase() !== def.wrapTag.toLowerCase()),
+            txt('Injected block tag (wrapper in prompt)', 'wrapTag', (v) => /^[a-z0-9_-]{1,24}$/i.test(v) && v.toLowerCase() !== def.tag.toLowerCase()),
         ),
     );
 

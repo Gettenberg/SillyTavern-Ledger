@@ -12,7 +12,7 @@ Manual: copy this folder to `data/<user>/extensions/SillyTavern-Ledger` and rest
 
 ## Use
 
-1. Extensions panel > **Ledger** > *Open settings*. Define blocks (`text` = one value, `list` = numbered items), a global prompt, depths. Or import `presets/roleplay-example.json`.
+1. Extensions panel > **Ledger** > *Open settings*. Define blocks (`text` = one value, `list` = numbered items), a global prompt, depths. Or import `presets/roleplay-example.json` or `presets/journal-style.json`.
 2. Show the panel with the wand menu entry, the drawer button or `/ledger`.
 3. Chat. The model answers, then appends:
 
@@ -39,7 +39,8 @@ Parser is tolerant: junk lines, unknown blocks/ids and a missing closing tag nev
 
 - **Apply depth** `0`: commands count right after the reply. `1`: they count after you reply (latest reply stays pending).
 - **Inject depth / role**: where the memory block lands in the prompt (default depth 4, system).
-- **Prefix / tag**: default `@` and `mem`. The injected instructions are generated from these, so parser and prompt always agree.
+- **Tag name**: the tag the model writes commands in (default `mem`). **Injected block tag**: the wrapper around the memory in the prompt (default `memory`). They must differ.
+- **Prefix**: default `@`. The injected instructions are generated from these, so parser and prompt always agree.
 - **Preview prompt** shows the exact injected text.
 
 Chat definitions are copies: editing blocks inside a chat never changes the preset. New chats copy the default preset.
