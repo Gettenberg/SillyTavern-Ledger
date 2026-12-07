@@ -1,0 +1,20 @@
+{
+  "ledger_preset": 1,
+  "name": "Roleplay example",
+  "definition": {
+    "globalPrompt": "This is long-term story memory. One short line per entry. Never repeat what is already stored. Remove entries that are finished, failed or no longer true.",
+    "blocks": [
+      { "id": "quests", "type": "list", "description": "Active quests and goals with status and reward if known. Remove when done or failed.", "maxItems": 10 },
+      { "id": "threads", "type": "list", "description": "Open plot threads: threats, mysteries, promises, debts. Only things that will matter later.", "maxItems": 10 },
+      { "id": "milestones", "type": "list", "description": "Major events that changed the story. Past tense, one line each. Never edit; only add.", "maxItems": 20 },
+      { "id": "loot", "type": "list", "description": "Notable items the player owns. Skip trivia and consumables.", "maxItems": 15 },
+      { "id": "relationships", "type": "list", "description": "Key NPCs and how they feel about the player. Format: Name: attitude (reason).", "maxItems": 10 },
+      { "id": "outfit", "type": "text", "description": "What the player character currently wears and holds. Rewrite the whole value when it changes." }
+    ],
+    "applyDepth": 0,
+    "injectDepth": 4,
+    "injectRole": "system",
+    "prefix": "@",
+    "tag": "mem"
+  }
+}

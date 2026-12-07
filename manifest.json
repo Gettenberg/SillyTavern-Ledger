@@ -1,0 +1,12 @@
+{
+  "display_name": "Ledger",
+  "loading_order": 10,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "style.css",
+  "author": "Gettenberg",
+  "version": "0.1.0",
+  "homePage": "https://github.com/Gettenberg/SillyTavern-Ledger",
+  "auto_update": true
+}
