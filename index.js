@@ -2,7 +2,7 @@
 // State = pure replay of the commands stored on AI messages. No build step, no deps.
 
 const MODULE = 'ledger';
-const MAX_VERSIONS = 5;
+const MAX_STEPS = 5;
 const ID_RE = /^[a-z0-9_]{1,24}$/;
 const ROLES = ['system', 'user', 'assistant'];
 
@@ -12,38 +12,62 @@ const esc = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const oneLine = (t) => String(t ?? '').replace(/\s*\n\s*/g, ' ').trim();
 const int = (v, def, min) => { v = parseInt(v, 10); return Number.isFinite(v) && v >= min ? v : def; };
 const toast = (type, msg) => window.toastr?.[type]?.(msg, 'Ledger');
+const validTag = (t) => /^[a-z0-9_-]{1,24}$/i.test(t || '');
+
+// Default parser: captures the commands in group 1, strips the whole match
+// (including an optional <details><summary>…</summary> wrapper around the tag).
+const parserFor = (tag) => `(?:<details>\\s*<summary>[^<]*</summary>\\s*)?<${esc(tag)}>([\\s\\S]*?)(?:</${esc(tag)}>|$)(?:\\s*</details>)?`;
 
 const DEFAULT_DEF = {
-    globalPrompt: 'Long-term story memory. One short line per entry. Never repeat what is already stored. Remove entries that are finished or no longer true.',
-    blocks: [
-        { id: 'quests', type: 'list', description: 'Active quests and goals with status. Remove when done or failed.', maxItems: 10 },
-        { id: 'threads', type: 'list', description: 'Open plot threads: threats, mysteries, promises, debts.', maxItems: 10 },
-        { id: 'loot', type: 'list', description: 'Notable items the player owns. Skip trivia.', maxItems: 15 },
-        { id: 'outfit', type: 'text', description: 'What the player character currently wears and holds. Rewrite the whole value when it changes.' },
-    ],
+    header: [
+        '<memory>',
+        'After your reply, update memory inside <mem></mem>. Write only what changed; omit unchanged blocks.',
+        'Commands start a line with @ . Ids refer to the numbers shown below. @append adds a short piece to the end of an existing entry.',
+        'Long-term story memory. One short line per entry. Never repeat what is already stored. Remove entries that are finished or no longer true.',
+    ].join('\n'),
+    footer: '</memory>',
+    parser: parserFor('mem'),
+    prefix: '@',
     applyDepth: 0,
     injectDepth: 4,
     injectRole: 'system',
-    prefix: '@',
-    tag: 'mem',
-    wrapTag: 'memory',
+    blocks: [
+        { id: 'milestones', type: 'list', description: 'Concrete turning points only (confession, betrayal, vow, death). One line per pair, arc with arrows, current state last. New beat for an existing pair: @append to its line.', maxItems: 8, separator: '; ', softLimit: 400, compressPrompt: 'Entry {ids} of {block} is too long. Rewrite it shorter with @set: merge beats, drop superseded ones, keep the current state and irreversible events.' },
+        { id: 'quests', type: 'list', description: 'Active quests and goals with status. Remove when done or failed.', maxItems: 10, separator: '; ', softLimit: 0, compressPrompt: '' },
+        { id: 'loot', type: 'list', description: 'Notable items the player owns. Skip trivia.', maxItems: 15, separator: '; ', softLimit: 0, compressPrompt: '' },
+    ],
 };
 
 // ───────────────────────────── definitions ─────────────────────────────
 
+// v0.1 definitions had globalPrompt/tag/wrapTag. Convert them once.
+function migrate(d) {
+    if (typeof d.header === 'string' || !('tag' in d || 'wrapTag' in d || 'globalPrompt' in d)) return d;
+    const tag = validTag(d.tag) ? d.tag : 'mem';
+    const wrap = validTag(d.wrapTag) ? d.wrapTag : 'memory';
+    const px = typeof d.prefix === 'string' && d.prefix.trim() ? d.prefix.trim() : '@';
+    return {
+        ...d,
+        header: [`<${wrap}>`, `After your reply, update memory inside <${tag}></${tag}>. Write only what changed; omit unchanged blocks.`,
+            `Commands start a line with ${px} . Ids refer to the numbers shown below. ${px}append adds a short piece to the end of an existing entry.`,
+            String(d.globalPrompt ?? '').trim()].filter(Boolean).join('\n'),
+        footer: `</${wrap}>`,
+        parser: parserFor(tag),
+    };
+}
+
 function normalizeDef(d) {
-    d = d && typeof d === 'object' ? d : {};
+    d = migrate(d && typeof d === 'object' ? d : {});
     const out = {
-        globalPrompt: typeof d.globalPrompt === 'string' ? d.globalPrompt : '',
-        blocks: [],
+        header: typeof d.header === 'string' ? d.header : DEFAULT_DEF.header,
+        footer: typeof d.footer === 'string' ? d.footer : DEFAULT_DEF.footer,
+        parser: typeof d.parser === 'string' ? d.parser : DEFAULT_DEF.parser,
+        prefix: typeof d.prefix === 'string' && d.prefix.trim() ? d.prefix.trim() : '@',
         applyDepth: int(d.applyDepth, 0, 0),
         injectDepth: int(d.injectDepth, 4, 0),
         injectRole: ROLES.includes(d.injectRole) ? d.injectRole : 'system',
-        prefix: typeof d.prefix === 'string' && d.prefix.trim() ? d.prefix.trim() : '@',
-        tag: /^[a-z0-9_-]{1,24}$/i.test(d.tag || '') ? d.tag : 'mem',
-        wrapTag: /^[a-z0-9_-]{1,24}$/i.test(d.wrapTag || '') ? d.wrapTag : 'memory',
+        blocks: [],
     };
-    if (out.wrapTag.toLowerCase() === out.tag.toLowerCase()) out.wrapTag = out.tag.toLowerCase() === 'memory' ? 'ledger_state' : 'memory';
     const seen = new Set();
     for (const b of Array.isArray(d.blocks) ? d.blocks : []) {
         const id = String(b?.id ?? '').toLowerCase();
@@ -51,6 +75,9 @@ function normalizeDef(d) {
         seen.add(id);
         const blk = { id, type: b.type === 'list' ? 'list' : 'text', description: String(b.description ?? '') };
         if (blk.type === 'list') blk.maxItems = int(b.maxItems, 15, 0);
+        blk.separator = typeof b.separator === 'string' ? b.separator : '; ';
+        blk.softLimit = int(b.softLimit, 0, 0);
+        blk.compressPrompt = String(b.compressPrompt ?? '');
         out.blocks.push(blk);
     }
     return out;
@@ -68,9 +95,10 @@ function settings() {
     return s;
 }
 const saveSettings = () => ctx().saveSettingsDebounced();
-const presetDef = () => normalizeDef(settings().presets[settings().defaultPreset]);
+const presetDef = (name) => normalizeDef(settings().presets[name ?? settings().defaultPreset]);
 
 let draft = null; // used only when no chat is open
+let draftPreset = null;
 function getDef() {
     const m = ctx().chatMetadata;
     if (m?.ledger?.def) return m.ledger.def;
@@ -82,6 +110,17 @@ function replaceDef(d) {
         c.chatMetadata.ledger ??= { initialOps: [] };
         c.chatMetadata.ledger.def = d;
     } else draft = d;
+    persistSoon();
+}
+function curPresetName() {
+    const S = settings();
+    const n = ctx().chatMetadata?.ledger?.preset ?? draftPreset;
+    return S.presets[n] ? n : S.defaultPreset;
+}
+function setCurPreset(n) {
+    const c = ctx();
+    if (c.chatId && c.chatMetadata) (c.chatMetadata.ledger ??= { initialOps: [] }).preset = n;
+    else draftPreset = n;
     persistSoon();
 }
 let saveT;
@@ -99,82 +138,104 @@ function setLedger(msg, data) {
 
 // ───────────────────────────── command protocol ─────────────────────────────
 
-function extractTags(text, tag) {
-    const t = esc(tag);
-    const re = new RegExp(`<${t}>([\\s\\S]*?)(?:</${t}>|$)`, 'gi');
+const compileParser = (src) => { try { return new RegExp(src, 'gi'); } catch { return null; } };
+const groupCount = (re) => new RegExp(re.source + '|').exec('').length - 1;
+
+function extractTags(text, parserSrc) {
+    const src = String(text ?? '');
+    const re = compileParser(parserSrc);
+    if (!re) return { found: false, raw: '', text: src, error: true };
+    const g = groupCount(re);
     const parts = [];
     let found = false;
-    const stripped = String(text ?? '').replace(re, (_, body) => { found = true; parts.push(body.trim()); return ''; });
+    const stripped = src.replace(re, (...a) => {
+        const whole = a[0];
+        if (!whole) return whole;
+        found = true;
+        parts.push(String(g > 0 ? (a[1] ?? '') : whole).trim());
+        return '';
+    });
     return { found, raw: parts.join('\n'), text: stripped.replace(/\s+$/, '') };
+}
+
+const VERBS = ['set', 'add', 'del', 'append'];
+
+function splitCommands(raw, px) {
+    const out = [];
+    let cur = null;
+    for (const line of String(raw ?? '').split(/\r?\n/)) {
+        const t = line.trimStart();
+        if (t.startsWith(px)) {
+            if (cur) out.push(cur);
+            const body = t.slice(px.length);
+            const i = body.indexOf(':');
+            cur = i < 0 ? { head: body, text: null, line: t } : { head: body.slice(0, i), text: body.slice(i + 1), line: t };
+        } else if (cur && cur.text !== null) cur.text += '\n' + line;
+    }
+    if (cur) out.push(cur);
+    return out;
 }
 
 function finishCmd(c) {
     const tk = c.head.trim().toLowerCase().split(/[\s,]+/).filter(Boolean);
     const [verb, block] = tk;
-    if (!['set', 'add', 'del'].includes(verb) || !block) return null;
+    if (!VERBS.includes(verb) || !block) return null;
     const ids = tk.slice(2).map((x) => parseInt(x, 10)).filter(Number.isInteger);
     return { verb, block, ids, text: c.text == null ? null : c.text.trim() };
 }
 
-function parseCommands(raw, def) {
-    const out = [];
-    const px = def.prefix || '@';
-    let cur = null;
-    const flush = () => { if (cur) { const c = finishCmd(cur); if (c) out.push(c); } cur = null; };
-    for (const line of String(raw ?? '').split(/\r?\n/)) {
-        const t = line.trimStart();
-        if (t.startsWith(px)) {
-            flush();
-            const body = t.slice(px.length);
-            const i = body.indexOf(':');
-            cur = i < 0 ? { head: body, text: null } : { head: body.slice(0, i), text: body.slice(i + 1) };
-        } else if (cur && cur.text !== null) cur.text += '\n' + line;
-    }
-    flush();
-    return out;
-}
+const parseCommands = (raw, def) => splitCommands(raw, def.prefix || '@').map(finishCmd).filter(Boolean);
 
 // ───────────────────────────── state (replay) ─────────────────────────────
 
 function emptyState(def) {
     const s = {};
     for (const b of def.blocks) {
+        const sep = String(b.separator ?? '; ').replace(/\\n/g, '\n');
         s[b.id] = b.type === 'list'
-            ? { type: 'list', items: [], next: 1, max: b.maxItems ?? 15 }
-            : { type: 'text', value: '' };
+            ? { type: 'list', items: [], next: 1, max: b.maxItems ?? 15, sep }
+            : { type: 'text', value: '', sep };
     }
     return s;
 }
 
-// cmd: {verb: set|add|del|replace, block, ids?, text?, value?}. Never throws on junk.
+// cmd: {verb: set|add|del|append|replace, block, ids?, text?, value?}.
+// Returns '' when applied, otherwise the reason it was skipped. Never throws on junk.
 function applyCmd(state, c) {
     const b = state?.[c?.block];
-    if (!b) return;
+    if (!b) return 'unknown block';
+    const ids = c.ids ?? [];
     if (c.verb === 'replace') {
         if (b.type === 'text' && typeof c.value === 'string') b.value = c.value;
         else if (b.type === 'list' && Array.isArray(c.value)) {
             b.items = c.value.map((x) => ({ id: x.id, text: oneLine(x.text) }));
             for (const x of b.items) b.next = Math.max(b.next, x.id + 1);
-        }
-        return;
+        } else return 'bad value';
+        return '';
     }
-    if (b.type === 'text') {
-        if (c.verb === 'del') b.value = '';
-        else if (c.text != null) b.value = String(c.text).trim();
-        return;
-    }
-    const ids = c.ids ?? [];
-    if (c.verb === 'add') {
-        const t = oneLine(c.text);
-        if (!t || (b.max > 0 && b.items.length >= b.max)) return;
-        b.items.push({ id: b.next++, text: t });
-    } else if (c.verb === 'set') {
-        const t = oneLine(c.text);
-        const it = b.items.find((x) => x.id === ids[0]);
-        if (it && t) it.text = t;
-    } else if (c.verb === 'del') {
+    if (c.verb === 'del') {
+        if (b.type === 'text') { b.value = ''; return ''; }
+        if (!ids.length) return 'missing id';
+        const before = b.items.length;
         b.items = b.items.filter((x) => !ids.includes(x.id));
+        return b.items.length < before ? '' : `unknown id ${ids.join(', ')}`;
     }
+    const t = b.type === 'text' ? String(c.text ?? '').trim() : oneLine(c.text);
+    if (!t) return 'missing text';
+    if (b.type === 'text') {
+        b.value = c.verb === 'append' && b.value ? b.value + b.sep + t : t;
+        return '';
+    }
+    if (c.verb === 'add') {
+        if (b.max > 0 && b.items.length >= b.max) return `limit reached (${b.max})`;
+        b.items.push({ id: b.next++, text: t });
+        return '';
+    }
+    if (ids[0] === undefined) return 'missing id';
+    const it = b.items.find((x) => x.id === ids[0]);
+    if (!it) return `unknown id ${ids[0]}`;
+    it.text = c.verb === 'append' ? oneLine(it.text + b.sep + t) : t;
+    return '';
 }
 
 const isAI = (m) => m && !m.is_user;
@@ -187,24 +248,22 @@ function supplierIndex(chat, applyDepth) {
     return -1;
 }
 
+function snapshot(state) {
+    const o = {};
+    for (const id of Object.keys(state)) {
+        const b = state[id];
+        o[id] = b.type === 'list' ? b.items.map((i) => ({ id: i.id, text: i.text })) : b.value;
+    }
+    return o;
+}
+
+// snaps = state right after each AI message's commands (before manual ops), oldest first
 function computeState(def, chat, opts = {}) {
     const applyDepth = opts.applyDepth ?? def.applyDepth;
     const initialOps = opts.initialOps ?? ctx().chatMetadata?.ledger?.initialOps ?? [];
     const state = emptyState(def);
-    const versions = {};
-    const sig = (b) => b.type === 'list' ? b.items.map((i) => `${i.id}:${i.text}`).join('\n') : b.value;
-    const record = () => {
-        for (const id of Object.keys(state)) {
-            const b = state[id];
-            const s = sig(b);
-            const arr = (versions[id] ??= []);
-            if (!arr.length || arr[arr.length - 1].sig !== s) {
-                arr.push({ sig: s, value: b.type === 'list' ? b.items.map((i) => ({ ...i })) : b.value });
-            }
-        }
-    };
     for (const op of initialOps) applyCmd(state, op);
-    record();
+    const snaps = [snapshot(state)];
     const n = chat.length;
     for (let i = 0; i < n; i++) {
         const m = chat[i];
@@ -213,10 +272,23 @@ function computeState(def, chat, opts = {}) {
         const L = m.extra?.ledger;
         if (!L) continue;
         if (L.raw) for (const c of parseCommands(L.raw, def)) applyCmd(state, c);
+        snaps.push(snapshot(state));
         for (const op of L.ops ?? []) applyCmd(state, op);
-        record();
     }
-    return { state, versions };
+    return { state, snaps };
+}
+
+// distinct consecutive snapshots, newest first, without the one equal to the live state
+function historyOf(state, snaps) {
+    const live = JSON.stringify(snapshot(state));
+    const out = [];
+    for (const s of snaps) {
+        const sg = JSON.stringify(s);
+        if (out.length && out[out.length - 1].sg === sg) continue;
+        out.push({ sg, s });
+    }
+    while (out.length && out[out.length - 1].sg === live) out.pop();
+    return out.reverse().slice(0, MAX_STEPS).map((x) => x.s);
 }
 
 function pendingCount(def, chat) {
@@ -232,15 +304,23 @@ function pendingCount(def, chat) {
 
 // ───────────────────────────── prompt injection ─────────────────────────────
 
+function compressHint(b, s) {
+    if (!(b.softLimit > 0) || !b.compressPrompt.trim()) return '';
+    const over = b.type === 'list'
+        ? s.items.filter((i) => i.text.length > b.softLimit).map((i) => i.id)
+        : (s.value.length > b.softLimit ? [''] : []);
+    if (!over.length) return '';
+    return b.compressPrompt
+        .replace(/\{block\}/g, b.id)
+        .replace(/\{ids\}/g, over.join(', '))
+        .replace(/[ \t]{2,}/g, ' ').replace(/ +\n/g, '\n').trim();
+}
+
 function buildInjection(state, def) {
     if (!def.blocks.length) return '';
     const px = def.prefix;
-    const L = [
-        `<${def.wrapTag}>`,
-        `After your reply, update memory inside <${def.tag}></${def.tag}>. Write only what changed; omit unchanged blocks.`,
-        `Commands start a line with ${px} . Ids refer to the numbers shown below.`,
-    ];
-    if (def.globalPrompt.trim()) L.push(def.globalPrompt.trim());
+    const L = [];
+    if (def.header.trim()) L.push(def.header.replace(/\s+$/, ''));
     for (const b of def.blocks) {
         const s = state[b.id];
         const desc = b.description.trim() ? ' ' + b.description.trim() : '';
@@ -248,17 +328,19 @@ function buildInjection(state, def) {
         if (b.type === 'list') {
             const cap = b.maxItems > 0 ? `${s.items.length}/${b.maxItems}` : `${s.items.length}`;
             L.push(`[${b.id}] (list, ${cap})${desc}`);
-            L.push(`  ${px}add ${b.id}: <text> | ${px}set ${b.id} <id>: <text> | ${px}del ${b.id} <id>`);
+            L.push(`  ${px}add ${b.id}: <text> | ${px}set ${b.id} <id>: <text> | ${px}append ${b.id} <id>: <text> | ${px}del ${b.id} <id>`);
             if (!s.items.length) L.push('  (empty)');
             for (const it of s.items) L.push(`  [${it.id}] ${it.text}`);
         } else {
             L.push(`[${b.id}] (text)${desc}`);
-            L.push(`  ${px}set ${b.id}: <text>`);
+            L.push(`  ${px}set ${b.id}: <text> | ${px}append ${b.id}: <text>`);
             if (!s.value) L.push('  (empty)');
             else for (const line of s.value.split('\n')) L.push('  ' + line);
         }
+        const hint = compressHint(b, s);
+        if (hint) for (const line of hint.split('\n')) L.push('  ' + line);
     }
-    L.push(`</${def.wrapTag}>`);
+    if (def.footer.trim()) L.push(def.footer.trim());
     return L.join('\n');
 }
 
@@ -279,6 +361,30 @@ function updateInjection(genType) {
     c.setExtensionPrompt(MODULE, text, pos, def.injectDepth, false, role);
 }
 
+// ───────────────────────────── parser debugger ─────────────────────────────
+
+function debugParser(sample, def, state) {
+    const re = compileParser(def.parser);
+    if (!re) return { error: 'Invalid regex' };
+    const g = groupCount(re);
+    const spans = [];
+    const parts = [];
+    for (const m of String(sample).matchAll(re)) {
+        if (!m[0]) continue;
+        spans.push([m.index, m.index + m[0].length]);
+        parts.push(String(g > 0 ? (m[1] ?? '') : m[0]).trim());
+    }
+    const st = clone(state);
+    const cmds = [];
+    for (const c of splitCommands(parts.join('\n'), def.prefix)) {
+        const cmd = finishCmd(c);
+        if (!cmd) { cmds.push({ line: c.line, ok: false, reason: 'unknown verb or missing block' }); continue; }
+        const why = applyCmd(st, cmd);
+        cmds.push({ line: c.line, ok: !why, reason: why });
+    }
+    return { spans, cmds };
+}
+
 // ───────────────────────────── events ─────────────────────────────
 
 function setMessageText(mesId, msg, text) {
@@ -292,7 +398,7 @@ function onReceived(mesId, type) {
     const c = ctx();
     const msg = c.chat[mesId];
     if (!isAI(msg)) return;
-    const t = extractTags(msg.mes, getDef().tag);
+    const t = extractTags(msg.mes, getDef().parser);
     const prev = msg.extra?.ledger;
     if (t.found || type === 'swipe' || type === 'regenerate') {
         let raw = t.raw;
@@ -309,7 +415,7 @@ function onEdited(mesId) {
     const c = ctx();
     const msg = c.chat[mesId];
     if (!isAI(msg)) return;
-    const t = extractTags(msg.mes, getDef().tag);
+    const t = extractTags(msg.mes, getDef().parser);
     if (t.found) {
         setLedger(msg, { raw: t.raw, ops: msg.extra?.ledger?.ops ?? [] });
         setMessageText(mesId, msg, t.text);
@@ -321,14 +427,17 @@ function onEdited(mesId) {
 function onChatChanged() {
     generating = false;
     draft = null;
+    histIdx = 0;
     const c = ctx();
     if (c.chatId && c.chatMetadata) {
         const m = c.chatMetadata;
         m.ledger ??= {};
         const fresh = !m.ledger.def;
-        m.ledger.def = normalizeDef(m.ledger.def ?? presetDef());
+        const nd = normalizeDef(m.ledger.def ?? presetDef());
+        if (fresh) m.ledger.preset = settings().defaultPreset;
+        if (fresh || JSON.stringify(nd) !== JSON.stringify(m.ledger.def)) persistSoon();
+        m.ledger.def = nd;
         m.ledger.initialOps ??= [];
-        if (fresh) persistSoon();
     }
     if (modalEl) renderSettings();
     scheduleRefresh();
@@ -344,22 +453,23 @@ function refreshAll() {
 }
 
 // manual edits: written as ops onto the message that currently supplies the state
-function addManualOp(op) {
+function addManualOps(ops) {
     const c = ctx();
     const def = getDef();
     const i = supplierIndex(c.chat, def.applyDepth);
     if (i >= 0) {
         const msg = c.chat[i];
         const prev = msg.extra?.ledger ?? { raw: '', ops: [] };
-        setLedger(msg, { raw: prev.raw ?? '', ops: [...(prev.ops ?? []), op] });
+        setLedger(msg, { raw: prev.raw ?? '', ops: [...(prev.ops ?? []), ...ops] });
         c.saveChat?.();
     } else if (c.chatMetadata) {
         c.chatMetadata.ledger ??= { initialOps: [] };
-        (c.chatMetadata.ledger.initialOps ??= []).push(op);
+        (c.chatMetadata.ledger.initialOps ??= []).push(...ops);
         persistSoon();
     }
     refreshAll();
 }
+const addManualOp = (op) => addManualOps([op]);
 
 // ───────────────────────────── tiny DOM helper ─────────────────────────────
 
@@ -399,14 +509,24 @@ async function askConfirm(text) {
 // ───────────────────────────── overlay ─────────────────────────────
 
 let overlayEl = null;
+let navRefs = null;
 let pendingRender = false;
-const verIdx = {};
+let histIdx = 0; // 0 = live state, n = n-th previous AI-commit state
+let lastView = null;
 
 function buildOverlay() {
     const S = settings();
+    navRefs = {
+        prev: h('button', { class: 'ledger-btn fa-solid fa-chevron-left', title: 'Older state', onclick: () => { histIdx++; renderOverlay(); } }),
+        lab: h('span', { class: 'ledger-count', text: 'now' }),
+        next: h('button', { class: 'ledger-btn fa-solid fa-chevron-right', title: 'Newer state', onclick: () => { histIdx = Math.max(0, histIdx - 1); renderOverlay(); } }),
+        restore: h('button', { class: 'ledger-restore menu_button', text: 'Restore', title: 'Restore all blocks to the shown state', onclick: onRestore }),
+    };
     const header = h('div', { class: 'ledger-head' },
         h('span', { class: 'ledger-title', text: 'Ledger' }),
         h('span', { class: 'ledger-badge', title: 'Commands waiting for apply depth' }),
+        h('div', { class: 'ledger-nav' }, navRefs.prev, navRefs.lab, navRefs.next),
+        navRefs.restore,
         h('button', { class: 'ledger-btn fa-solid fa-gear', title: 'Settings', onclick: openSettings }),
         h('button', { class: 'ledger-btn fa-solid fa-xmark', title: 'Hide', onclick: () => toggleOverlay(false) }),
     );
@@ -454,6 +574,19 @@ function toggleOverlay(force) {
     renderOverlay();
 }
 
+function onRestore() {
+    if (!lastView || !histIdx) return;
+    const snap = lastView.hist[histIdx - 1];
+    if (!snap) return;
+    const live = snapshot(lastView.state);
+    const ops = [];
+    for (const id of Object.keys(snap)) {
+        if (JSON.stringify(live[id]) !== JSON.stringify(snap[id])) ops.push({ verb: 'replace', block: id, value: clone(snap[id]) });
+    }
+    histIdx = 0;
+    if (ops.length) addManualOps(ops); else renderOverlay();
+}
+
 function renderOverlay() {
     if (!overlayEl) return;
     const S = settings();
@@ -465,12 +598,23 @@ function renderOverlay() {
 
     const c = ctx();
     const def = getDef();
-    const { state, versions } = computeState(def, c.chat ?? []);
+    const { state, snaps } = computeState(def, c.chat ?? []);
+    const hist = historyOf(state, snaps);
+    histIdx = Math.min(histIdx, hist.length);
+    lastView = { hist, state };
+    const view = histIdx === 0 ? snapshot(state) : hist[histIdx - 1];
+    const editable = histIdx === 0;
+
+    navRefs.prev.disabled = histIdx >= hist.length;
+    navRefs.next.disabled = histIdx === 0;
+    navRefs.lab.textContent = histIdx ? `${histIdx}/${hist.length}` : 'now';
+    navRefs.restore.style.display = histIdx ? '' : 'none';
+
     const body = overlayEl.querySelector('.ledger-body');
     const scroll = body.scrollTop;
     body.replaceChildren();
     if (!def.blocks.length) body.append(h('div', { class: 'ledger-empty', text: 'No blocks yet. Open settings and add some.' }));
-    for (const b of def.blocks) body.append(renderCard(b, state[b.id], versions[b.id] ?? []));
+    for (const b of def.blocks) body.append(renderCard(b, state[b.id], view[b.id], editable));
     body.scrollTop = scroll;
 
     const badge = overlayEl.querySelector('.ledger-badge');
@@ -479,31 +623,13 @@ function renderOverlay() {
     badge.style.display = p ? '' : 'none';
 }
 
-function renderCard(b, st, vers) {
-    const list = vers.slice(-MAX_VERSIONS).reverse(); // newest first
-    const idx = Math.min(verIdx[b.id] ?? 0, Math.max(list.length - 1, 0));
-    verIdx[b.id] = idx;
-    const cur = list[idx];
-    const editable = idx === 0;
-
-    const nav = h('div', { class: 'ledger-nav' },
-        h('button', { class: 'ledger-btn fa-solid fa-chevron-left', title: 'Older', disabled: idx >= list.length - 1, onclick: () => { verIdx[b.id] = idx + 1; renderOverlay(); } }),
-        h('span', { class: 'ledger-count', text: `${list.length ? idx + 1 : 1}/${Math.max(list.length, 1)}` }),
-        h('button', { class: 'ledger-btn fa-solid fa-chevron-right', title: 'Newer', disabled: idx === 0, onclick: () => { verIdx[b.id] = idx - 1; renderOverlay(); } }),
-    );
+function renderCard(b, st, val, editable) {
     const head = h('div', { class: 'ledger-card-head' },
         h('span', { class: 'ledger-card-title', text: b.id, title: b.description }),
-        h('span', { class: 'ledger-type', text: b.type }),
-        nav,
-        !editable && h('button', {
-            class: 'ledger-restore menu_button', text: 'Restore',
-            onclick: () => { addManualOp({ verb: 'replace', block: b.id, value: cur.value }); verIdx[b.id] = 0; renderOverlay(); },
-        }),
-    );
-
+        h('span', { class: 'ledger-type', text: b.type }));
     let content;
     if (b.type === 'text') {
-        const ta = h('textarea', { class: 'ledger-text text_pole', rows: 1, value: cur ? cur.value : '', disabled: !editable, placeholder: '(empty)' });
+        const ta = h('textarea', { class: 'ledger-text text_pole', rows: 1, value: val ?? '', disabled: !editable, placeholder: '(empty)' });
         autosize(ta);
         ta.addEventListener('blur', () => {
             const v = ta.value.trim();
@@ -512,12 +638,12 @@ function renderCard(b, st, vers) {
         });
         content = ta;
     } else {
-        content = renderList(b, cur ? cur.value : [], st, editable);
+        content = renderList(b, val ?? [], editable);
     }
     return h('div', { class: 'ledger-card' }, head, content);
 }
 
-function renderList(b, items, st, editable) {
+function renderList(b, items, editable) {
     const wrap = h('div', { class: 'ledger-list' });
     const row = (it) => {
         const ta = h('textarea', { class: 'ledger-item text_pole', rows: 1, value: it.text, disabled: !editable });
@@ -560,7 +686,7 @@ function renderList(b, items, st, editable) {
 // ───────────────────────────── settings window ─────────────────────────────
 
 let modalEl = null;
-let selPreset = null;
+let lastSample = '';
 
 function openSettings() {
     if (modalEl) return;
@@ -582,8 +708,12 @@ function renderSettings() {
 
     const num = (label, key, min) => h('label', { class: 'ledger-field' }, label,
         h('input', { class: 'text_pole', type: 'number', min, value: def[key], onchange: (e) => { def[key] = int(e.target.value, def[key], min); e.target.value = def[key]; touch(); } }));
-    const txt = (label, key, valid) => h('label', { class: 'ledger-field' }, label,
-        h('input', { class: 'text_pole', type: 'text', value: def[key], onchange: (e) => { const v = e.target.value.trim(); if (valid(v)) def[key] = v; e.target.value = def[key]; touch(); } }));
+
+    const parserInput = h('input', { class: 'text_pole ledger-mono', type: 'text', value: def.parser });
+    const parserErr = h('div', { class: 'ledger-err', text: 'Invalid regex: the parser will find nothing.' });
+    const checkParser = () => { parserErr.style.display = compileParser(parserInput.value) ? 'none' : ''; };
+    parserInput.addEventListener('input', () => { def.parser = parserInput.value; checkParser(); touch(); });
+    checkParser();
 
     const general = h('div', { class: 'ledger-section' },
         h('h4', { text: 'General' }),
@@ -593,14 +723,17 @@ function renderSettings() {
             num('Inject depth', 'injectDepth', 0),
             h('label', { class: 'ledger-field' }, 'Inject role',
                 h('select', { class: 'text_pole', onchange: (e) => { def.injectRole = e.target.value; touch(); } }, ROLES.map((r) => h('option', { value: r, text: r, selected: r === def.injectRole })))),
-            txt('Command prefix', 'prefix', (v) => v.length > 0),
-            txt('Tag name (model writes commands in it)', 'tag', (v) => /^[a-z0-9_-]{1,24}$/i.test(v) && v.toLowerCase() !== def.wrapTag.toLowerCase()),
-            txt('Injected block tag (wrapper in prompt)', 'wrapTag', (v) => /^[a-z0-9_-]{1,24}$/i.test(v) && v.toLowerCase() !== def.tag.toLowerCase()),
+            h('label', { class: 'ledger-field' }, 'Command prefix',
+                h('input', { class: 'text_pole', type: 'text', value: def.prefix, onchange: (e) => { const v = e.target.value.trim(); if (v) def.prefix = v; e.target.value = def.prefix; touch(); } })),
         ),
+        h('label', { class: 'ledger-field' }, 'Parser regex (flags: gi). Group 1 = commands; the whole match is stripped from the message. No group = whole match.', parserInput),
+        parserErr,
     );
 
-    const gp = h('div', { class: 'ledger-section' }, h('h4', { text: 'Global prompt' }),
-        h('textarea', { class: 'text_pole', rows: 4, value: def.globalPrompt, oninput: (e) => { def.globalPrompt = e.target.value; touch(); } }));
+    const hf = h('div', { class: 'ledger-section' }, h('h4', { text: 'Header (before blocks)' }),
+        h('textarea', { class: 'text_pole', rows: 6, value: def.header, oninput: (e) => { def.header = e.target.value; touch(); } }),
+        h('h4', { text: 'Footer (after blocks)' }),
+        h('textarea', { class: 'text_pole', rows: 2, value: def.footer, oninput: (e) => { def.footer = e.target.value; touch(); } }));
 
     const blocks = h('div', { class: 'ledger-section' }, h('h4', { text: 'Blocks' }));
     def.blocks.forEach((b, i) => {
@@ -618,6 +751,13 @@ function renderSettings() {
                 h('button', { class: 'ledger-btn fa-solid fa-trash', title: 'Delete', onclick: async () => { if (await askConfirm(`Delete block "${b.id}"? Its data is hidden, not erased.`)) { def.blocks.splice(i, 1); touch(); rerender(); } } }),
             ),
             h('textarea', { class: 'text_pole', rows: 2, placeholder: 'Description for the model: what belongs here, update rules', value: b.description, oninput: (e) => { b.description = e.target.value; touch(); } }),
+            h('div', { class: 'ledger-bhead' },
+                h('label', { class: 'ledger-inline' }, '@append separator',
+                    h('input', { class: 'text_pole ledger-sep', type: 'text', value: b.separator, title: 'Use \\n for a newline', onchange: (e) => { b.separator = e.target.value; touch(); } })),
+                h('label', { class: 'ledger-inline' }, 'soft limit (chars, 0 = off)',
+                    h('input', { class: 'text_pole ledger-max', type: 'number', min: 0, value: b.softLimit, onchange: (e) => { b.softLimit = int(e.target.value, 0, 0); touch(); } })),
+            ),
+            h('textarea', { class: 'text_pole', rows: 2, value: b.compressPrompt, placeholder: 'Shown only when an entry exceeds the soft limit. {block} = block id, {ids} = ids of the long entries.', oninput: (e) => { b.compressPrompt = e.target.value; touch(); } }),
         ));
     });
     blocks.append(h('button', {
@@ -627,24 +767,31 @@ function renderSettings() {
             if (!id) return;
             if (!ID_RE.test(id)) return toast('error', 'Bad id. Use a-z, 0-9 and _ (1 to 24 chars).');
             if (def.blocks.some((x) => x.id === id)) return toast('error', 'That id already exists.');
-            def.blocks.push({ id, type: 'list', description: '', maxItems: 15 });
+            def.blocks.push({ id, type: 'list', description: '', maxItems: 15, separator: '; ', softLimit: 0, compressPrompt: '' });
             touch(); rerender();
         },
     }));
 
     box.replaceChildren(
         h('div', { class: 'ledger-mhead' }, h('h3', { text: 'Ledger settings' }), h('button', { class: 'ledger-btn fa-solid fa-xmark', onclick: closeSettings })),
-        general, gp, blocks, presetBar(def, S, rerender),
-        h('div', { class: 'ledger-section' }, h('button', { class: 'menu_button', text: 'Preview prompt', onclick: showPreview })),
+        presetBar(S, rerender), general, hf, blocks,
+        h('div', { class: 'ledger-section' }, h('button', { class: 'menu_button', text: 'Preview prompt / test parser', onclick: showPreview })),
     );
     box.scrollTop = scroll;
 }
 
-function presetBar(def, S, rerender) {
-    if (!selPreset || !S.presets[selPreset]) selPreset = S.defaultPreset;
+function applyPreset(name) {
+    replaceDef(normalizeDef(settings().presets[name]));
+    setCurPreset(name);
+    renderSettings();
+    scheduleRefresh();
+}
+
+function presetBar(S, rerender) {
+    const cur = curPresetName();
     const names = Object.keys(S.presets);
-    const sel = h('select', { class: 'text_pole', onchange: () => { selPreset = sel.value; } },
-        names.map((n) => h('option', { value: n, selected: n === selPreset, text: n + (n === S.defaultPreset ? ' ★' : '') })));
+    const sel = h('select', { class: 'text_pole', title: 'Selecting a preset replaces this chat\'s definition', onchange: () => applyPreset(sel.value) },
+        names.map((n) => h('option', { value: n, selected: n === cur, text: n + (n === S.defaultPreset ? ' ★' : '') })));
     const btn = (text, fn, title) => h('button', { class: 'menu_button', text, title, onclick: fn });
     const file = h('input', { type: 'file', accept: '.json,application/json', style: 'display:none' });
     file.addEventListener('change', async () => {
@@ -653,45 +800,73 @@ function presetBar(def, S, rerender) {
             const d = normalizeDef(j.definition ?? j);
             let name = String(j.name || file.files[0].name.replace(/\.json$/i, '')).trim() || 'Imported';
             while (S.presets[name]) name += ' (2)';
-            S.presets[name] = d; selPreset = name; saveSettings(); rerender(); toast('success', `Imported "${name}"`);
+            S.presets[name] = d; saveSettings(); applyPreset(name); toast('success', `Imported "${name}"`);
         } catch { toast('error', 'Import failed: not a valid preset JSON.'); }
         file.value = '';
     });
-    return h('div', { class: 'ledger-section' }, h('h4', { text: 'Presets' }), sel,
+    return h('div', { class: 'ledger-section' }, h('h4', { text: 'Preset' }), sel,
         h('div', { class: 'ledger-btnrow' },
-            btn('Load into chat', () => { replaceDef(normalizeDef(S.presets[selPreset])); rerender(); scheduleRefresh(); }, 'Replaces this chat\'s definition'),
-            btn('Save', () => { S.presets[selPreset] = normalizeDef(def); saveSettings(); toast('success', `Saved "${selPreset}"`); }, 'Overwrite selected preset with this chat\'s definition'),
+            btn('Save', () => { S.presets[cur] = normalizeDef(getDef()); saveSettings(); toast('success', `Saved "${cur}"`); }, 'Overwrite the selected preset with this chat\'s definition'),
             btn('Save as new', async () => {
                 const name = await askName('Preset name');
                 if (!name) return;
                 if (S.presets[name] && !(await askConfirm(`Overwrite "${name}"?`))) return;
-                S.presets[name] = normalizeDef(def); selPreset = name; saveSettings(); rerender();
+                S.presets[name] = normalizeDef(getDef()); setCurPreset(name); saveSettings(); rerender();
             }),
             btn('Delete', async () => {
                 if (names.length <= 1) return toast('error', 'Keep at least one preset.');
-                if (!(await askConfirm(`Delete preset "${selPreset}"?`))) return;
-                delete S.presets[selPreset];
-                if (S.defaultPreset === selPreset) S.defaultPreset = Object.keys(S.presets)[0];
-                selPreset = S.defaultPreset; saveSettings(); rerender();
+                if (!(await askConfirm(`Delete preset "${cur}"? This chat switches to the default preset.`))) return;
+                delete S.presets[cur];
+                if (S.defaultPreset === cur) S.defaultPreset = Object.keys(S.presets)[0];
+                saveSettings(); applyPreset(S.defaultPreset);
             }),
-            btn('Set as default', () => { S.defaultPreset = selPreset; saveSettings(); rerender(); }, 'Used for new chats'),
+            btn('Set as default', () => { S.defaultPreset = cur; saveSettings(); rerender(); }, 'Used for new chats'),
             btn('Import JSON', () => file.click()),
             btn('Export JSON', () => {
-                const out = JSON.stringify({ ledger_preset: 1, name: selPreset, definition: normalizeDef(S.presets[selPreset]) }, null, 2);
-                const a = h('a', { href: URL.createObjectURL(new Blob([out], { type: 'application/json' })), download: `${selPreset}.json` });
+                const out = JSON.stringify({ ledger_preset: 2, name: cur, definition: normalizeDef(S.presets[cur]) }, null, 2);
+                const a = h('a', { href: URL.createObjectURL(new Blob([out], { type: 'application/json' })), download: `${cur}.json` });
                 a.click(); URL.revokeObjectURL(a.href);
             }),
             file,
         ));
 }
 
+function renderDebug(sample, def, state) {
+    if (!sample.trim()) return [h('div', { class: 'ledger-hint', text: 'Paste a model reply above to see what the parser captures.' })];
+    const r = debugParser(sample, def, state);
+    if (r.error) return [h('div', { class: 'ledger-err', text: r.error })];
+    const marked = [];
+    let pos = 0;
+    for (const [a, b] of r.spans) {
+        if (a < pos) continue;
+        marked.push(sample.slice(pos, a), h('mark', { text: sample.slice(a, b) }));
+        pos = b;
+    }
+    marked.push(sample.slice(pos));
+    const out = [h('pre', { class: 'ledger-pre' }, marked)];
+    if (!r.spans.length) out.push(h('div', { class: 'ledger-err', text: 'Parser matched nothing.' }));
+    else if (!r.cmds.length) out.push(h('div', { class: 'ledger-err', text: 'Matched, but no command lines found (check the prefix).' }));
+    for (const c of r.cmds) {
+        out.push(h('div', { class: c.ok ? 'ledger-ok' : 'ledger-err', text: `${c.ok ? '✓' : '✗'} ${c.line.slice(0, 120)}${c.ok ? '' : '  → ' + c.reason}` }));
+    }
+    return out;
+}
+
 function showPreview() {
     const def = getDef();
-    const text = buildInjection(computeState(def, ctx().chat ?? []).state, def) || '(nothing: no blocks defined)';
+    const { state } = computeState(def, ctx().chat ?? []);
+    const text = buildInjection(state, def) || '(nothing: no blocks defined)';
+    const out = h('div', { class: 'ledger-dbg' });
+    const sample = h('textarea', { class: 'text_pole', rows: 6, placeholder: 'Paste a model reply here…', value: lastSample });
+    const draw = () => out.replaceChildren(...renderDebug(sample.value, def, state));
+    sample.addEventListener('input', () => { lastSample = sample.value; draw(); });
+    draw();
     const bd = h('div', { class: 'ledger-backdrop ledger-top', onmousedown: (e) => { if (e.target === bd) bd.remove(); } },
         h('div', { class: 'ledger-modal' },
             h('div', { class: 'ledger-mhead' }, h('h3', { text: 'Injected prompt' }), h('button', { class: 'ledger-btn fa-solid fa-xmark', onclick: () => bd.remove() })),
-            h('pre', { class: 'ledger-pre', text })));
+            h('pre', { class: 'ledger-pre', text }),
+            h('div', { class: 'ledger-mhead' }, h('h3', { text: 'Parser test' })),
+            sample, out));
     document.body.append(bd);
 }
 
@@ -744,4 +919,4 @@ function init() {
 
 if (typeof jQuery === 'function') jQuery(init);
 
-export const __test = { normalizeDef, extractTags, parseCommands, computeState, buildInjection, applyCmd, supplierIndex, DEFAULT_DEF };
+export const __test = { normalizeDef, extractTags, parseCommands, computeState, historyOf, buildInjection, applyCmd, supplierIndex, debugParser, DEFAULT_DEF };

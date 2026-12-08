@@ -1,61 +1,62 @@
 # SillyTavern-Ledger
 
-Long/mid-term roleplay memory for SillyTavern. The model writes short change commands after its reply; Ledger keeps the state **outside the chat text**, injects it into the prompt, and shows it in an editable floating panel.
+A small framework for long-term roleplay memory in SillyTavern. The model writes short change commands after its reply; Ledger keeps the state **outside the chat text**, injects it into the prompt, and shows it in an editable floating panel.
 
-Thoughts, time, location and other fast-changing flavor are out of scope. Use your own journal prompt for those.
+Everything is configurable text: header, footer, block descriptions, parser regex, compression hints. Problems are meant to be solved by context engineering, not by extension updates.
 
 ## Install
 
-Extensions (puzzle icon) > **Install extension** > paste the repo URL > Install. Needs `git` on the ST server and SillyTavern 1.12+ (`SillyTavern.getContext()`).
+Extensions (puzzle icon) > **Install extension** > paste the repo URL. Needs `git` on the ST server and SillyTavern 1.12+.
 
-Manual: copy this folder to `data/<user>/extensions/SillyTavern-Ledger` and restart.
+## How it works
 
-## Use
-
-1. Extensions panel > **Ledger** > *Open settings*. Define blocks (`text` = one value, `list` = numbered items), a global prompt, depths. Or import `presets/roleplay-example.json` or `presets/journal-style.json`.
-2. Show the panel with the wand menu entry, the drawer button or `/ledger`.
-3. Chat. The model answers, then appends:
+State is a pure replay of the commands stored on AI messages, so swipes, regenerations and deletions are always correct.
 
 ```
 <mem>
-@set outfit: black coat, no armor
-@add threads: Lord Rain is hunting the key
-@set quests 2: Find the key (in progress)
-@del threads 1
+@add quests: Main: find the key
+@set quests 1: Main: find the key (in progress)
+@append milestones 1: lovers
+@del threads 2
 </mem>
 ```
-
-Ledger strips that block from the message, stores it on the message, and replays all stored commands to build the state. Swipes, regenerations and deletions are correct by construction.
 
 | Verb | text block | list block |
 | --- | --- | --- |
 | `set` | rewrite value | `@set block id: text` |
 | `add` | same as set | `@add block: text` |
-| `del` | clear | `@del block 1 2` or `1,2` |
+| `append` | add to the end (block separator) | `@append block id: text` |
+| `del` | clear | `@del block 1 2` |
 
-Parser is tolerant: junk lines, unknown blocks/ids and a missing closing tag never break anything.
+## Prompt = header + blocks + footer
 
-## Settings that matter
+- **Header / footer**: your own text, injected as is. Put the protocol explanation, wrapper tags and global rules here. Keep the header consistent with the parser and prefix.
+- **Blocks**: generated from your block definitions (description, syntax line, current items).
+- **Soft limit**: per block, in characters. When an entry exceeds it, the block's *compress prompt* is added under the block. `{block}` becomes the block id, `{ids}` the ids of the long entries (empty for text blocks).
+- **@append separator**: per block, default `; ` (`\n` for a newline).
 
-- **Apply depth** `0`: commands count right after the reply. `1`: they count after you reply (latest reply stays pending).
-- **Inject depth / role**: where the memory block lands in the prompt (default depth 4, system).
-- **Tag name**: the tag the model writes commands in (default `mem`). **Injected block tag**: the wrapper around the memory in the prompt (default `memory`). They must differ.
-- **Prefix**: default `@`. The injected instructions are generated from these, so parser and prompt always agree.
-- **Preview prompt** shows the exact injected text.
+## Parser
 
-Chat definitions are copies: editing blocks inside a chat never changes the preset. New chats copy the default preset.
+One regex (flags `gi`). Group 1 = commands; the whole match is removed from the visible message. Without a group, the whole match is the commands. Default:
+
+```
+(?:<details>\s*<summary>[^<]*</summary>\s*)?<mem>([\s\S]*?)(?:</mem>|$)(?:\s*</details>)?
+```
+
+It strips the tag and an optional `<details><summary>…</summary>` wrapper around it (so the commands stay folded while streaming), and tolerates a missing closing tag. An invalid regex just matches nothing.
+
+**Preview prompt / test parser** shows the exact injected text and lets you paste a model reply: the captured part is highlighted and every command is marked applied or skipped with the reason.
 
 ## Overlay
 
-Edit text/list entries inline. `<` `>` walk the last 5 distinct values of a block; **Restore** writes the old value back. Manual edits are stored on the message supplying the current state, so swiping or deleting that message drops them.
+Edit blocks inline. The arrows in the header walk up to 5 previous states (state right after each AI reply, without your manual edits); **Restore** puts all blocks back to the shown state. Manual edits live on the message that supplies the current state, so swiping or deleting it drops them.
+
+## Presets
+
+Selecting a preset applies it to the current chat immediately. Edits are per chat; use **Save** or **Save as new** to keep them in a preset. New chats copy the default preset. Presets from 0.1.x are converted automatically.
 
 ## Known limits
 
 - Deleting/editing a message mid-chat re-runs the replay, so later by-id commands can hit shifted ids. Tail deletions are exact.
-- The raw tag is briefly visible while streaming.
-- Changing a block's type empties it in the replay output. Ids can't be renamed (delete and recreate).
-- Renaming/deleting a block hides its data; recreating the same id brings it back.
-
-## Dev notes
-
-Single ES module, no build. Core logic (`parseCommands`, `computeState`, `buildInjection`) is pure and exposed via `__test` for node testing.
+- Changing a block's type empties it in the replay output. Ids can't be renamed.
+- Deleting a block hides its data; recreating the same id brings it back.
