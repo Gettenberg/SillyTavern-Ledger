@@ -1,0 +1,48 @@
+{
+  "ledger_preset": 2,
+  "name": "Ledger default",
+  "definition": {
+    "header": "<memory>\nAfter your reply, update memory inside <mem></mem>. Write only what changed; omit unchanged blocks.\n\nHOW TO WRITE A COMMAND\nOne command per line, parts in this exact order:\n@COMMAND BLOCK KEY: TEXT\n- COMMAND: @set writes or replaces an entry. @add creates a new entry (numbered blocks: no KEY, the number is assigned for you; named blocks: same as @set). @append adds a short piece to the end of an existing entry. @del removes an entry (no TEXT).\n- BLOCK: the block name in [brackets] below, written exactly.\n- KEY: which entry. Numbered blocks: the number shown in [brackets]. Named blocks: the name (an NPC, a pair \"A ↔ B\", a quest title), copied exactly as shown.\n- TEXT: everything after the colon.\nNamed blocks: if the KEY does not exist yet, @set, @add and @append create it, so never check first.\nIf a block shows a note about long entries, rewrite those entries shorter with @set (same KEY).\n\nLong-term story memory. Keep entries short. Never repeat what is already stored. Remove entries that are finished or no longer true.",
+    "footer": "</memory>",
+    "parser": "(?:<details>\\s*<summary>[^<]*</summary>\\s*)?<mem>([\\s\\S]*?)(?:</mem>|$)(?:\\s*</details>)?",
+    "prefix": "@",
+    "applyDepth": 0,
+    "injectDepth": 4,
+    "injectRole": "system",
+    "blocks": [
+      {
+        "id": "milestones",
+        "type": "list",
+        "description": "Concrete turning points only (confession, betrayal, vow, death). One entry per pair: KEY = \"A ↔ B\", written in the same order as first used. TEXT = the arc in short beats, current state last.",
+        "maxItems": 8,
+        "keys": "named",
+        "separator": "; ",
+        "softLimit": 400,
+        "compressPrompt": "Entries {ids} of {block} are too long. Rewrite each shorter with @set (same KEY): merge beats, drop superseded ones, keep the current state and irreversible events.",
+        "syntax": "{prefix}set {block} <NPC> ↔ <NPC>: <arc, beats separated by ;>\n{prefix}append {block} <NPC> ↔ <NPC>: <one new beat>\n{prefix}del {block} <NPC> ↔ <NPC>"
+      },
+      {
+        "id": "quests",
+        "type": "list",
+        "description": "KEY = quest title. TEXT = status, plan, reward. @del when done or failed.",
+        "maxItems": 10,
+        "keys": "named",
+        "separator": "; ",
+        "softLimit": 300,
+        "compressPrompt": "Entries {ids} of {block} are too long. Rewrite each shorter with @set (same KEY).",
+        "syntax": ""
+      },
+      {
+        "id": "loot",
+        "type": "list",
+        "description": "Notable items the player owns. Skip trivia.",
+        "maxItems": 15,
+        "keys": "numeric",
+        "separator": "; ",
+        "softLimit": 0,
+        "compressPrompt": "",
+        "syntax": ""
+      }
+    ]
+  }
+}

@@ -21,17 +21,20 @@ State is a pure replay of the commands stored on AI messages, so swipes, regener
 </mem>
 ```
 
-| Verb | text block | list block |
-| --- | --- | --- |
-| `set` | rewrite value | `@set block id: text` |
-| `add` | same as set | `@add block: text` |
-| `append` | add to the end (block separator) | `@append block id: text` |
-| `del` | clear | `@del block 1 2` |
+| Verb | text block | numbered list | named list |
+| --- | --- | --- | --- |
+| `set` | rewrite value | `@set block 2: text` | `@set block Name: text` |
+| `add` | same as set | `@add block: text` (new entry) | same as set |
+| `append` | add to the end | `@append block 2: text` | `@append block Name: text` |
+| `del` | clear | `@del block 1 2` | `@del block Name` |
+
+**Named lists** use a name as the key (an NPC, a pair `A ↔ B`, a quest title) instead of a number. `set`, `add` and `append` are upserts: an unknown key is created, a known one is updated, so the model never has to check first. Keys match case- and whitespace-insensitively (the first written form is displayed), cannot contain `:` and are limited to 60 characters. The mode is set per block. Switching it later re-reads old commands in the new mode, so decide before you start.
 
 ## Prompt = header + blocks + footer
 
 - **Header / footer**: your own text, injected as is. Put the protocol explanation, wrapper tags and global rules here. Keep the header consistent with the parser and prefix.
 - **Blocks**: generated from your block definitions (description, syntax line, current items).
+- **Syntax** (per block): an example of the command format for the model. Empty = auto-generated line. `{prefix}` and `{block}` are substituted, one line per command. The model never sees its own past commands (they are stripped from the chat), so this line is its only format reference.
 - **Soft limit**: per block, in characters. When an entry exceeds it, the block's *compress prompt* is added under the block. `{block}` becomes the block id, `{ids}` the ids of the long entries (empty for text blocks).
 - **@append separator**: per block, default `; ` (`\n` for a newline).
 
@@ -53,7 +56,7 @@ Edit blocks inline. The arrows in the header walk up to 5 previous states (state
 
 ## Presets
 
-Selecting a preset applies it to the current chat immediately. Edits are per chat; use **Save** or **Save as new** to keep them in a preset. New chats copy the default preset. Presets from 0.1.x are converted automatically.
+`presets/ledger-default.json` is the reference default (import it from the preset bar). Selecting a preset applies it to the current chat immediately. Edits are per chat; use **Save** or **Save as new** to keep them in a preset. New chats copy the default preset. Presets from 0.1.x are converted automatically.
 
 ## Known limits
 

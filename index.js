@@ -22,8 +22,18 @@ const DEFAULT_DEF = {
     header: [
         '<memory>',
         'After your reply, update memory inside <mem></mem>. Write only what changed; omit unchanged blocks.',
-        'Commands start a line with @ . Ids refer to the numbers shown below. @append adds a short piece to the end of an existing entry.',
-        'Long-term story memory. One short line per entry. Never repeat what is already stored. Remove entries that are finished or no longer true.',
+        '',
+        'HOW TO WRITE A COMMAND',
+        'One command per line, parts in this exact order:',
+        '@COMMAND BLOCK KEY: TEXT',
+        '- COMMAND: @set writes or replaces an entry. @add creates a new entry (numbered blocks: no KEY, the number is assigned for you; named blocks: same as @set). @append adds a short piece to the end of an existing entry. @del removes an entry (no TEXT).',
+        '- BLOCK: the block name in [brackets] below, written exactly.',
+        '- KEY: which entry. Numbered blocks: the number shown in [brackets]. Named blocks: the name (an NPC, a pair "A ↔ B", a quest title), copied exactly as shown.',
+        '- TEXT: everything after the colon.',
+        'Named blocks: if the KEY does not exist yet, @set, @add and @append create it, so never check first.',
+        'If a block shows a note about long entries, rewrite those entries shorter with @set (same KEY).',
+        '',
+        'Long-term story memory. Keep entries short. Never repeat what is already stored. Remove entries that are finished or no longer true.',
     ].join('\n'),
     footer: '</memory>',
     parser: parserFor('mem'),
@@ -32,9 +42,9 @@ const DEFAULT_DEF = {
     injectDepth: 4,
     injectRole: 'system',
     blocks: [
-        { id: 'milestones', type: 'list', description: 'Concrete turning points only (confession, betrayal, vow, death). One line per pair, arc with arrows, current state last. New beat for an existing pair: @append to its line.', maxItems: 8, separator: '; ', softLimit: 400, compressPrompt: 'Entry {ids} of {block} is too long. Rewrite it shorter with @set: merge beats, drop superseded ones, keep the current state and irreversible events.' },
-        { id: 'quests', type: 'list', description: 'Active quests and goals with status. Remove when done or failed.', maxItems: 10, separator: '; ', softLimit: 0, compressPrompt: '' },
-        { id: 'loot', type: 'list', description: 'Notable items the player owns. Skip trivia.', maxItems: 15, separator: '; ', softLimit: 0, compressPrompt: '' },
+        { id: 'milestones', type: 'list', description: 'Concrete turning points only (confession, betrayal, vow, death). One entry per pair: KEY = "A ↔ B", written in the same order as first used. TEXT = the arc in short beats, current state last.', maxItems: 8, keys: 'named', separator: '; ', softLimit: 400, compressPrompt: 'Entries {ids} of {block} are too long. Rewrite each shorter with @set (same KEY): merge beats, drop superseded ones, keep the current state and irreversible events.', syntax: '{prefix}set {block} <NPC> ↔ <NPC>: <arc, beats separated by ;>\n{prefix}append {block} <NPC> ↔ <NPC>: <one new beat>\n{prefix}del {block} <NPC> ↔ <NPC>' },
+        { id: 'quests', type: 'list', description: 'KEY = quest title. TEXT = status, plan, reward. @del when done or failed.', maxItems: 10, keys: 'named', separator: '; ', softLimit: 300, compressPrompt: 'Entries {ids} of {block} are too long. Rewrite each shorter with @set (same KEY).', syntax: '' },
+        { id: 'loot', type: 'list', description: 'Notable items the player owns. Skip trivia.', maxItems: 15, keys: 'numeric', separator: '; ', softLimit: 0, compressPrompt: '', syntax: '' },
     ],
 };
 
@@ -74,10 +84,14 @@ function normalizeDef(d) {
         if (!ID_RE.test(id) || seen.has(id)) continue;
         seen.add(id);
         const blk = { id, type: b.type === 'list' ? 'list' : 'text', description: String(b.description ?? '') };
-        if (blk.type === 'list') blk.maxItems = int(b.maxItems, 15, 0);
+        if (blk.type === 'list') {
+            blk.maxItems = int(b.maxItems, 15, 0);
+            blk.keys = b.keys === 'named' ? 'named' : 'numeric';
+        }
         blk.separator = typeof b.separator === 'string' ? b.separator : '; ';
         blk.softLimit = int(b.softLimit, 0, 0);
         blk.compressPrompt = String(b.compressPrompt ?? '');
+        blk.syntax = String(b.syntax ?? '');
         out.blocks.push(blk);
     }
     return out;
@@ -177,11 +191,14 @@ function splitCommands(raw, px) {
 }
 
 function finishCmd(c) {
-    const tk = c.head.trim().toLowerCase().split(/[\s,]+/).filter(Boolean);
-    const [verb, block] = tk;
-    if (!VERBS.includes(verb) || !block) return null;
-    const ids = tk.slice(2).map((x) => parseInt(x, 10)).filter(Number.isInteger);
-    return { verb, block, ids, text: c.text == null ? null : c.text.trim() };
+    const m = /^\s*(\S+)\s+(\S+)\s*([\s\S]*)$/.exec(c.head);
+    if (!m) return null;
+    const verb = m[1].toLowerCase();
+    const block = m[2].toLowerCase();
+    if (!VERBS.includes(verb)) return null;
+    const rest = m[3].trim();
+    const ids = rest.split(/[\s,]+/).map((x) => parseInt(x, 10)).filter(Number.isInteger);
+    return { verb, block, ids, key: rest.replace(/\s+/g, ' '), text: c.text == null ? null : c.text.trim() };
 }
 
 const parseCommands = (raw, def) => splitCommands(raw, def.prefix || '@').map(finishCmd).filter(Boolean);
@@ -193,13 +210,17 @@ function emptyState(def) {
     for (const b of def.blocks) {
         const sep = String(b.separator ?? '; ').replace(/\\n/g, '\n');
         s[b.id] = b.type === 'list'
-            ? { type: 'list', items: [], next: 1, max: b.maxItems ?? 15, sep }
+            ? { type: 'list', items: [], next: 1, max: b.maxItems ?? 15, sep, named: b.keys === 'named' }
             : { type: 'text', value: '', sep };
     }
     return s;
 }
 
-// cmd: {verb: set|add|del|append|replace, block, ids?, text?, value?}.
+const nk = (k) => String(k ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
+const MAX_KEY = 60;
+
+// cmd: {verb: set|add|del|append|replace, block, ids?, key?, text?, value?}.
+// Numeric list blocks address entries by ids, named ones by key (case/space-insensitive).
 // Returns '' when applied, otherwise the reason it was skipped. Never throws on junk.
 function applyCmd(state, c) {
     const b = state?.[c?.block];
@@ -209,14 +230,20 @@ function applyCmd(state, c) {
         if (b.type === 'text' && typeof c.value === 'string') b.value = c.value;
         else if (b.type === 'list' && Array.isArray(c.value)) {
             b.items = c.value.map((x) => ({ id: x.id, text: oneLine(x.text) }));
-            for (const x of b.items) b.next = Math.max(b.next, x.id + 1);
+            for (const x of b.items) if (typeof x.id === 'number') b.next = Math.max(b.next, x.id + 1);
         } else return 'bad value';
         return '';
     }
     if (c.verb === 'del') {
         if (b.type === 'text') { b.value = ''; return ''; }
-        if (!ids.length) return 'missing id';
         const before = b.items.length;
+        if (b.named) {
+            const k = nk(c.key);
+            if (!k) return 'missing key';
+            b.items = b.items.filter((x) => nk(x.id) !== k);
+            return b.items.length < before ? '' : `unknown key ${c.key}`;
+        }
+        if (!ids.length) return 'missing id';
         b.items = b.items.filter((x) => !ids.includes(x.id));
         return b.items.length < before ? '' : `unknown id ${ids.join(', ')}`;
     }
@@ -224,6 +251,16 @@ function applyCmd(state, c) {
     if (!t) return 'missing text';
     if (b.type === 'text') {
         b.value = c.verb === 'append' && b.value ? b.value + b.sep + t : t;
+        return '';
+    }
+    if (b.named) { // set / add / append are all upserts
+        const key = String(c.key ?? '').replace(/\s+/g, ' ').trim();
+        if (!key) return 'missing key';
+        if (key.length > MAX_KEY) return `key too long (max ${MAX_KEY})`;
+        const it = b.items.find((x) => nk(x.id) === nk(key));
+        if (it) { it.text = c.verb === 'append' ? oneLine(it.text + b.sep + t) : t; return ''; }
+        if (b.max > 0 && b.items.length >= b.max) return `limit reached (${b.max})`;
+        b.items.push({ id: key, text: t });
         return '';
     }
     if (c.verb === 'add') {
@@ -325,15 +362,20 @@ function buildInjection(state, def) {
         const s = state[b.id];
         const desc = b.description.trim() ? ' ' + b.description.trim() : '';
         L.push('');
+        const custom = b.syntax.trim()
+            ? b.syntax.split('\n').filter((l) => l.trim()).map((l) => '  ' + l.replace(/\{prefix\}/g, px).replace(/\{block\}/g, b.id))
+            : null;
         if (b.type === 'list') {
             const cap = b.maxItems > 0 ? `${s.items.length}/${b.maxItems}` : `${s.items.length}`;
-            L.push(`[${b.id}] (list, ${cap})${desc}`);
-            L.push(`  ${px}add ${b.id}: <text> | ${px}set ${b.id} <id>: <text> | ${px}append ${b.id} <id>: <text> | ${px}del ${b.id} <id>`);
+            L.push(`[${b.id}] (${b.keys === 'named' ? 'named list' : 'list'}, ${cap})${desc}`);
+            L.push(...(custom ?? [b.keys === 'named'
+                ? `  ${px}set ${b.id} <key>: <text> | ${px}append ${b.id} <key>: <text> | ${px}del ${b.id} <key>`
+                : `  ${px}add ${b.id}: <text> | ${px}set ${b.id} <id>: <text> | ${px}append ${b.id} <id>: <text> | ${px}del ${b.id} <id>`]));
             if (!s.items.length) L.push('  (empty)');
             for (const it of s.items) L.push(`  [${it.id}] ${it.text}`);
         } else {
             L.push(`[${b.id}] (text)${desc}`);
-            L.push(`  ${px}set ${b.id}: <text> | ${px}append ${b.id}: <text>`);
+            L.push(...(custom ?? [`  ${px}set ${b.id}: <text> | ${px}append ${b.id}: <text>`]));
             if (!s.value) L.push('  (empty)');
             else for (const line of s.value.split('\n')) L.push('  ' + line);
         }
@@ -644,6 +686,8 @@ function renderCard(b, st, val, editable) {
 }
 
 function renderList(b, items, editable) {
+    const named = b.keys === 'named';
+    const ref = (it) => (named ? { key: it.id } : { ids: [it.id] });
     const wrap = h('div', { class: 'ledger-list' });
     const row = (it) => {
         const ta = h('textarea', { class: 'ledger-item text_pole', rows: 1, value: it.text, disabled: !editable });
@@ -652,11 +696,11 @@ function renderList(b, items, editable) {
         ta.addEventListener('blur', () => {
             const v = oneLine(ta.value);
             if (v === it.text) return;
-            addManualOp(v ? { verb: 'set', block: b.id, ids: [it.id], text: v } : { verb: 'del', block: b.id, ids: [it.id] });
+            addManualOp(v ? { verb: 'set', block: b.id, ...ref(it), text: v } : { verb: 'del', block: b.id, ...ref(it) });
         });
         return h('div', { class: 'ledger-row' },
-            h('span', { class: 'ledger-id', text: it.id }), ta,
-            editable && h('button', { class: 'ledger-btn fa-solid fa-xmark', title: 'Delete', onclick: () => addManualOp({ verb: 'del', block: b.id, ids: [it.id] }) }),
+            h('span', { class: named ? 'ledger-id ledger-key' : 'ledger-id', text: String(it.id), title: String(it.id) }), ta,
+            editable && h('button', { class: 'ledger-btn fa-solid fa-xmark', title: 'Delete', onclick: () => addManualOp({ verb: 'del', block: b.id, ...ref(it) }) }),
         );
     };
     for (const it of items) wrap.append(row(it));
@@ -664,19 +708,22 @@ function renderList(b, items, editable) {
         wrap.append(h('button', {
             class: 'ledger-add menu_button fa-solid fa-plus', title: 'Add item',
             onclick: (e) => {
+                const ki = named ? h('input', { class: 'ledger-keyin text_pole', type: 'text', placeholder: 'Key' }) : null;
                 const ta = h('textarea', { class: 'ledger-item text_pole', rows: 1, placeholder: 'New item' });
-                const r = h('div', { class: 'ledger-row' }, h('span', { class: 'ledger-id', text: '+' }), ta);
+                const r = h('div', { class: 'ledger-row' }, h('span', { class: 'ledger-id', text: '+' }), ki, ta);
                 e.currentTarget.before(r);
                 let done = false;
                 const commit = () => {
                     if (done) return;
                     done = true;
                     const v = oneLine(ta.value);
-                    if (v) addManualOp({ verb: 'add', block: b.id, text: v }); else r.remove();
+                    const k = ki ? oneLine(ki.value) : '';
+                    if (v && (!named || k)) addManualOp({ verb: 'add', block: b.id, text: v, ...(named ? { key: k } : {}) }); else r.remove();
                 };
+                r.addEventListener('focusout', (ev) => { if (!r.contains(ev.relatedTarget)) commit(); });
                 ta.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); ta.blur(); } });
-                ta.addEventListener('blur', commit);
-                ta.focus();
+                ki?.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); ta.focus(); } });
+                (ki ?? ta).focus();
             },
         }));
     }
@@ -741,8 +788,10 @@ function renderSettings() {
         blocks.append(h('div', { class: 'ledger-bcard' },
             h('div', { class: 'ledger-bhead' },
                 h('b', { text: b.id }),
-                h('select', { class: 'text_pole', onchange: (e) => { b.type = e.target.value; if (b.type === 'list') b.maxItems ??= 15; else delete b.maxItems; touch(); rerender(); } },
+                h('select', { class: 'text_pole', onchange: (e) => { b.type = e.target.value; if (b.type === 'list') { b.maxItems ??= 15; b.keys ??= 'numeric'; } else { delete b.maxItems; delete b.keys; } touch(); rerender(); } },
                     ['text', 'list'].map((t) => h('option', { value: t, text: t, selected: t === b.type }))),
+                b.type === 'list' && h('select', { class: 'text_pole', title: 'How entries are addressed', onchange: (e) => { b.keys = e.target.value; touch(); rerender(); } },
+                    [['numeric', 'numbered'], ['named', 'named']].map(([v, l]) => h('option', { value: v, text: l, selected: v === b.keys }))),
                 b.type === 'list' && h('label', { class: 'ledger-inline' }, 'max',
                     h('input', { class: 'text_pole ledger-max', type: 'number', min: 0, value: b.maxItems, title: '0 = unlimited', onchange: (e) => { b.maxItems = int(e.target.value, 15, 0); touch(); } })),
                 h('span', { class: 'ledger-spacer' }),
@@ -751,6 +800,7 @@ function renderSettings() {
                 h('button', { class: 'ledger-btn fa-solid fa-trash', title: 'Delete', onclick: async () => { if (await askConfirm(`Delete block "${b.id}"? Its data is hidden, not erased.`)) { def.blocks.splice(i, 1); touch(); rerender(); } } }),
             ),
             h('textarea', { class: 'text_pole', rows: 2, placeholder: 'Description for the model: what belongs here, update rules', value: b.description, oninput: (e) => { b.description = e.target.value; touch(); } }),
+            h('textarea', { class: 'text_pole ledger-mono', rows: 2, value: b.syntax, placeholder: 'Syntax example for the model. Empty = auto-generated line. {prefix} and {block} are substituted.', oninput: (e) => { b.syntax = e.target.value; touch(); } }),
             h('div', { class: 'ledger-bhead' },
                 h('label', { class: 'ledger-inline' }, '@append separator',
                     h('input', { class: 'text_pole ledger-sep', type: 'text', value: b.separator, title: 'Use \\n for a newline', onchange: (e) => { b.separator = e.target.value; touch(); } })),
@@ -767,7 +817,7 @@ function renderSettings() {
             if (!id) return;
             if (!ID_RE.test(id)) return toast('error', 'Bad id. Use a-z, 0-9 and _ (1 to 24 chars).');
             if (def.blocks.some((x) => x.id === id)) return toast('error', 'That id already exists.');
-            def.blocks.push({ id, type: 'list', description: '', maxItems: 15, separator: '; ', softLimit: 0, compressPrompt: '' });
+            def.blocks.push({ id, type: 'list', description: '', maxItems: 15, keys: 'numeric', separator: '; ', softLimit: 0, compressPrompt: '', syntax: '' });
             touch(); rerender();
         },
     }));
