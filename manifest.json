@@ -5,8 +5,8 @@
   "optional": [],
   "js": "index.js",
   "css": "style.css",
-  "author": "<github user>",
+  "author": "Gettenberg",
   "version": "0.2.0",
-  "homePage": "https://github.com/<user>/SillyTavern-Ledger",
+  "homePage": "https://github.com/Gettenberg/SillyTavern-Ledger",
   "auto_update": true
 }
